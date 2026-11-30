@@ -692,9 +692,12 @@ Logging/
 +-- tests/                  # Host, Cortex-M build and FreeRTOS simulator tests
 +-- library.json            # PlatformIO manifest
 +-- library.properties      # Arduino IDE / arduino-cli manifest
++-- LICENSE.txt             # BSD 3-Clause license
 +-- README.md
 ```
 
 ## License
 
-(C) 2025 Anatoli Arkhipenko. All rights reserved.
+BSD 3-Clause. See [LICENSE.txt](LICENSE.txt).
+
+Copyright (c) 2025-2026, Anatoli Arkhipenko.
