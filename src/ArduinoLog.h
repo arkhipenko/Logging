@@ -12,6 +12,14 @@
   *                   Requires C++11, <type_traits> and a C library whose
   *                   snprintf supports floats and 64-bit integers
   *                   (ESP32; not AVR).
+  *
+  *                   LOGGING_ARDUINOLOG_SINK (3.2.0): the same interface
+  *                   without Arduino. Log.begin() takes a byte sink function
+  *                   instead of a Print object, the prefix and suffix
+  *                   callbacks receive that sink, and the String and
+  *                   IPAddress argument types are left out. Arduino.h is not
+  *                   included. Define it as a global build flag so
+  *                   ArduinoLog.cpp sees it too.
   ******************************************************************************
   * @attention
   *
@@ -22,6 +30,20 @@
 #ifndef __ARDUINOLOG_H
 #define __ARDUINOLOG_H
 
+#include <stddef.h>
+
+#if defined(LOGGING_ARDUINOLOG_SINK)
+
+// Sink facade: no Arduino header, no String or IPAddress arguments. The flash
+// string helper is only declared, so an F() string still prints as text in a
+// file that also includes Arduino.h.
+#define LOG_COMPAT_SINK      1
+#define LOG_COMPAT_IPADDRESS 0
+class __FlashStringHelper;
+
+#else
+
+#define LOG_COMPAT_SINK 0
 #include <Arduino.h>
 
 // IPAddress (%I). Not every core declares it in Arduino.h: n-able 0.3.1
@@ -43,6 +65,8 @@
 #define LOG_COMPAT_IPADDRESS 1
 #endif
 
+#endif  // LOGGING_ARDUINOLOG_SINK
+
 // ArduinoLog switch: DISABLE_LOGGING turns logging off as before. Define it
 // as a global build flag so the library sources see it too.
 #if defined(DISABLE_LOGGING) && !defined(LOGGING_DISABLE_LOGGING)
@@ -58,14 +82,26 @@
 
 #include "logging.h"
 #include "logging_format.h"
-#include <stddef.h>
 #include <type_traits>
 
 // *************************************************************************
 //  ArduinoLog Constants
 // *************************************************************************
 
+#if LOG_COMPAT_SINK
+/**
+ * @brief Byte sink: writes len bytes of data (not NUL-terminated, len can be
+ *        0) to the output. Called under the library lock; a call that timed
+ *        out on the lock goes on without it, so two tasks can be inside the
+ *        sink at the same time.
+ */
+typedef void (*log_sink_t)(const char *data, size_t len);
+typedef log_sink_t log_arduino_output_t;
+typedef void (*printfunction)(log_sink_t sink);
+#else
+typedef Print *log_arduino_output_t;
 typedef void (*printfunction)(Print *);
+#endif
 
 #define ARDUINO_LOG_LEVEL_SILENT  0
 #define ARDUINO_LOG_LEVEL_FATAL   1
@@ -90,11 +126,11 @@ typedef void (*printfunction)(Print *);
 #define CR "\n"
 
 // *************************************************************************
-//  Arduino Print Backend Driver
+//  Arduino Print / Sink Backend Driver
 // *************************************************************************
 
 /**
- * @brief Line layout of the Arduino Print driver
+ * @brief Line layout of the Arduino Print driver and the sink driver
  */
 typedef enum {
     LOG_ARDUINO_LAYOUT_ARDUINOLOG = 0,  // prefix(), "N: ", message, "\n", suffix() - as ArduinoLog
@@ -102,18 +138,25 @@ typedef enum {
 } log_arduino_layout_t;
 
 /**
- * @brief Configuration of the Arduino Print driver (cfg->config)
+ * @brief Configuration of the Arduino Print driver and the sink driver (cfg->config)
  */
 typedef struct {
-    Print *output;                  // destination (Serial, ...); NULL = no output
+    log_arduino_output_t output;    // destination (Serial, or the sink function); NULL = no output
     bool show_level;                // ARDUINOLOG layout: print "F: ", "E: " ... "V: "
     printfunction prefix;           // ARDUINOLOG layout: called before each line
     printfunction suffix;           // ARDUINOLOG layout: called after each line end
     log_arduino_layout_t layout;
 } log_arduino_print_cfg_t;
 
+#if LOG_COMPAT_SINK
+/** @brief Backend driver that writes to a log_sink_t function */
+extern const log_backend_driver_t log_driver_sink;
+#define LOG_ARDUINOLOG_DRIVER log_driver_sink
+#else
 /** @brief Backend driver that writes to an Arduino Print object */
 extern const log_backend_driver_t log_driver_arduino_print;
+#define LOG_ARDUINOLOG_DRIVER log_driver_arduino_print
+#endif
 
 // *************************************************************************
 //  Argument Conversion (internal)
@@ -133,11 +176,29 @@ extern const log_backend_driver_t log_driver_arduino_print;
 
 namespace logging_compat {
 
+// Pointer targets that print as text: the character types and the flash
+// string helper
+template <typename T>
+struct is_text_char {
+    typedef typename std::remove_cv<T>::type U;
+    static const bool value = std::is_same<U, char>::value ||
+                              std::is_same<U, signed char>::value ||
+                              std::is_same<U, unsigned char>::value ||
+                              std::is_same<U, __FlashStringHelper>::value;
+};
+
+#if LOG_COMPAT_SINK
+#define LOG_COMPAT_TYPE_ERROR \
+    "ArduinoLog: unsupported argument type (sink build: use a number, bool, char* or pointer; String and IPAddress are not supported)"
+#else
+#define LOG_COMPAT_TYPE_ERROR \
+    "ArduinoLog: unsupported argument type (use a number, bool, char*, String, IPAddress or pointer)"
+#endif
+
 // Unsupported types are rejected at compile time
 template <typename T, typename Enable = void>
 struct arg_traits {
-    static_assert(sizeof(T) == 0,
-                  "ArduinoLog: unsupported argument type (use a number, bool, char*, String, IPAddress or pointer)");
+    static_assert(sizeof(T) == 0, LOG_COMPAT_TYPE_ERROR);
     static const unsigned char kind = 0;
     static void store(log_value_t &, const T &) {}
 };
@@ -178,21 +239,21 @@ struct arg_traits<T, typename std::enable_if<std::is_enum<T>::value>::type> {
     static LOG_COMPAT_INLINE void store(log_value_t &v, T x) { arg_traits<U>::store(v, static_cast<U>(x)); }
 };
 
-// Strings: character pointers, flash strings, String and classes derived from it
+// Strings: character pointers and flash strings
 template <typename T>
-struct arg_traits<T *, typename std::enable_if<std::is_same<typename std::remove_cv<T>::type, char>::value ||
-                                               std::is_same<typename std::remove_cv<T>::type, signed char>::value ||
-                                               std::is_same<typename std::remove_cv<T>::type, unsigned char>::value ||
-                                               std::is_same<typename std::remove_cv<T>::type, __FlashStringHelper>::value>::type> {
+struct arg_traits<T *, typename std::enable_if<is_text_char<T>::value>::type> {
     static const unsigned char kind = LOG_VAL_STRING;
     static LOG_COMPAT_INLINE void store(log_value_t &v, T *x) { v.s = reinterpret_cast<const char *>(x); }
 };
 
+#if !LOG_COMPAT_SINK
+// String and classes derived from it
 template <typename T>
 struct arg_traits<T, typename std::enable_if<std::is_base_of<String, T>::value>::type> {
     static const unsigned char kind = LOG_VAL_STRING;
     static LOG_COMPAT_INLINE void store(log_value_t &v, const T &x) { v.s = x.c_str(); }
 };
+#endif
 
 #if LOG_COMPAT_IPADDRESS
 // IPv4 address
@@ -207,10 +268,7 @@ struct arg_traits<T, typename std::enable_if<std::is_base_of<IPAddress, T>::valu
 
 // Other pointers, and nullptr
 template <typename T>
-struct arg_traits<T *, typename std::enable_if<!std::is_same<typename std::remove_cv<T>::type, char>::value &&
-                                               !std::is_same<typename std::remove_cv<T>::type, signed char>::value &&
-                                               !std::is_same<typename std::remove_cv<T>::type, unsigned char>::value &&
-                                               !std::is_same<typename std::remove_cv<T>::type, __FlashStringHelper>::value>::type> {
+struct arg_traits<T *, typename std::enable_if<!is_text_char<T>::value>::type> {
     static const unsigned char kind = LOG_VAL_POINTER;
     static LOG_COMPAT_INLINE void store(log_value_t &v, T *x) { v.p = (const void *)x; }
 };
@@ -239,10 +297,12 @@ LOG_COMPAT_INLINE void store_all(log_value_t *v, const A0 &a0, const Args &... a
     store_all(v + 1, args...);
 }
 
-// Format argument: C string, flash string or String
+// Format argument: C string, flash string or String (no String in a sink build)
 LOG_COMPAT_INLINE const char *format_ptr(const char *s) { return s; }
 LOG_COMPAT_INLINE const char *format_ptr(const __FlashStringHelper *s) { return reinterpret_cast<const char *>(s); }
+#if !LOG_COMPAT_SINK
 LOG_COMPAT_INLINE const char *format_ptr(const String &s) { return s.c_str(); }
+#endif
 
 /**
  * @brief ArduinoLog level (1-6) to library level
@@ -269,16 +329,17 @@ class Logging {
     Logging();
 
     /**
-     * @brief Start logging to a Print object
+     * @brief Start logging to a Print object, or to a sink function with
+     *        LOGGING_ARDUINOLOG_SINK
      *
      * Creates the platform mutex and, unless log_init() was already called,
      * installs one backend that writes to output in the ArduinoLog layout.
      *
      * @param level Messages at this ArduinoLog level or more severe are logged
-     * @param output Destination (for example &Serial)
+     * @param output Destination (for example &Serial, or a log_sink_t)
      * @param showLevel Print "F: ", "E: " ... "V: " before each message
      */
-    void begin(int level, Print *output, bool showLevel = true);
+    void begin(int level, log_arduino_output_t output, bool showLevel = true);
 
     void setLevel(int level);
     int getLevel() const;
@@ -286,7 +347,7 @@ class Logging {
     bool getShowLevel() const;
     void setPrefix(printfunction f);
     void setSuffix(printfunction f);
-    void setOutput(Print *output);
+    void setOutput(log_arduino_output_t output);
 
     // Not in ArduinoLog: switch this object's output off and on. The level and
     // the other settings are kept. Enabled after construction; begin() keeps

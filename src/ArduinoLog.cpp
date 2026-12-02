@@ -1,8 +1,10 @@
 /**
   ******************************************************************************
   * @file           : ArduinoLog.cpp
-  * @brief          : ArduinoLog-compatible interface and Arduino Print driver
-  * @note           : Compiled only in Arduino builds (ARDUINO defined)
+  * @brief          : ArduinoLog-compatible interface; Arduino Print driver, or
+  *                   the sink driver with LOGGING_ARDUINOLOG_SINK
+  * @note           : Compiled in Arduino builds (ARDUINO defined) and in
+  *                   builds that define LOGGING_ARDUINOLOG_SINK
   ******************************************************************************
   * @attention
   *
@@ -10,14 +12,34 @@
   * This code is provided as-is, without warranty of any kind.
   */
 
-#if defined(ARDUINO)
+#if defined(ARDUINO) || defined(LOGGING_ARDUINOLOG_SINK)
 
 #include "ArduinoLog.h"
 #include "logging_internal.h"
 #include <string.h>
 
 // *************************************************************************
-//  Arduino Print Backend Driver
+//  Output primitives: a Print object, or the sink function
+// *************************************************************************
+
+static inline void log_out_str(log_arduino_output_t out, const char *s) {
+#if LOG_COMPAT_SINK
+    out(s, strlen(s));
+#else
+    out->print(s);
+#endif
+}
+
+static inline void log_out_char(log_arduino_output_t out, char c) {
+#if LOG_COMPAT_SINK
+    out(&c, 1);
+#else
+    out->print(c);
+#endif
+}
+
+// *************************************************************************
+//  Backend Driver
 // *************************************************************************
 
 /**
@@ -41,18 +63,18 @@ static char log_arduino_level_char(unsigned int level) {
  *
  * Out of line, so the ArduinoLog layout does not carry the prefix buffer.
  */
-static LOG_NOINLINE void log_arduino_print_standard(Print *out, unsigned int level, const char *tag,
+static LOG_NOINLINE void log_arduino_print_standard(log_arduino_output_t out, unsigned int level, const char *tag,
                                                     const char *file, int line,
                                                     const char *timestamp_str, const char *message) {
     char prefix[LOG_PREFIX_BUFFER_SIZE];
     log_format_prefix(prefix, sizeof(prefix), level, tag, file, line, timestamp_str);
-    out->print(prefix);
-    out->print(message);
-    out->print("\r\n");
+    log_out_str(out, prefix);
+    log_out_str(out, message);
+    log_out_str(out, "\r\n");
 }
 
 /**
- * @brief Write one record to the Print object in cfg->config
+ * @brief Write one record to the output in cfg->config
  *
  * ARDUINOLOG layout: prefix(output), "N: ", message, "\n", suffix(output).
  * The suffix follows the line end, as it did in ArduinoLog for messages
@@ -68,7 +90,7 @@ static void log_arduino_print_write(void *internal, const log_backend_cfg_t *cfg
     if (!pc || !pc->output) {
         return;
     }
-    Print *out = pc->output;
+    log_arduino_output_t out = pc->output;
 
     if (pc->layout == LOG_ARDUINO_LAYOUT_STANDARD) {
         log_arduino_print_standard(out, level, tag, file, line, timestamp_str, message);
@@ -79,18 +101,22 @@ static void log_arduino_print_write(void *internal, const log_backend_cfg_t *cfg
         pc->prefix(out);
     }
     if (pc->show_level) {
-        out->print(log_arduino_level_char(level));
-        out->print(": ");
+        log_out_char(out, log_arduino_level_char(level));
+        log_out_str(out, ": ");
     }
-    out->print(message);
-    out->print("\n");
+    log_out_str(out, message);
+    log_out_str(out, "\n");
     if (pc->suffix) {
         pc->suffix(out);
     }
 }
 
-const log_backend_driver_t log_driver_arduino_print = {
+const log_backend_driver_t LOG_ARDUINOLOG_DRIVER = {
+#if LOG_COMPAT_SINK
+    "sink",
+#else
     "arduino_print",
+#endif
     NULL,
     NULL,
     log_arduino_print_write,
@@ -109,7 +135,7 @@ Logging::Logging() : _level(ARDUINO_LOG_LEVEL_SILENT), _enabled(true) {
     memset(&_backend, 0, sizeof(_backend));
 }
 
-void Logging::begin(int level, Print *output, bool showLevel) {
+void Logging::begin(int level, log_arduino_output_t output, bool showLevel) {
 #ifndef LOGGING_DISABLE_LOGGING
     setLevel(level);
     _cfg.show_level = showLevel;
@@ -119,7 +145,7 @@ void Logging::begin(int level, Print *output, bool showLevel) {
     if (!log_is_initialized()) {
         memset(&_backend, 0, sizeof(_backend));
         _backend.type = LOG_OUTPUT_CUSTOM;
-        _backend.driver = &log_driver_arduino_print;
+        _backend.driver = &LOG_ARDUINOLOG_DRIVER;
         _backend.level = LOGGING_LEVEL_DEBUG;          // filtering is done by setLevel()
         _backend.enabled = true;
         _backend.config = &_cfg;
@@ -181,7 +207,7 @@ void Logging::setSuffix(printfunction f) {
     _cfg.suffix = f;
 }
 
-void Logging::setOutput(Print *output) {
+void Logging::setOutput(log_arduino_output_t output) {
     _cfg.output = output;
 }
 
@@ -197,4 +223,4 @@ void Logging::disable() {
 Logging Log;
 #endif
 
-#endif // ARDUINO
+#endif // ARDUINO || LOGGING_ARDUINOLOG_SINK

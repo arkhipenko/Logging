@@ -105,6 +105,34 @@ $CXX -std=gnu++11 -Wall -Wextra -Werror -DARDUINO=100 -Icore_noip -I$SRC -c ip_n
     && $CXX -std=gnu++11 -Wall -Wextra -Werror -DARDUINO=100 -Icore_noip -I$SRC -c "$SRC/ArduinoLog.cpp" -o ip_none_al.o \
     && pass "core without IPAddress.h: ArduinoLog.h builds, IPAddress left out" || fail "core without IPAddress.h"
 
+echo "== ArduinoLog interface, sink facade: no Arduino header on the path (ASan, UBSan) =="
+SINKFLAGS="-Wall -Wextra -Werror -g $SAN -DLOGGING_ARDUINOLOG_SINK -I$SRC"
+for std in gnu++11 gnu++17; do
+    $CXX -std=$std $SINKFLAGS -o "t_arduinolog_sink_$std" "$HERE/test_arduinolog_sink.cpp" "$SRC/ArduinoLog.cpp" san_*.o -lpthread \
+        && run "arduinolog_sink_$std" "./t_arduinolog_sink_$std" || fail "ArduinoLog sink build $std"
+done
+printf '#include <ArduinoLog.h>\n#if defined(ARDUINO) || defined(__ARDUINO_H__)\n#error arduino\n#endif\nvoid f(void) { Log.notice("x %%d" CR, 1); }\n' > sink_noarduino.cpp
+$CXX -std=gnu++11 $SINKFLAGS -c sink_noarduino.cpp -o sink_noarduino.o && pass "sink facade compiles with no Arduino header available" || fail "sink facade without Arduino"
+printf '#include <ArduinoLog.h>\nvolatile unsigned long vul = 1;\nvoid f(void) { Log.notice("x %%d %%lu" CR, 1, vul); Log.begin(ARDUINO_LOG_LEVEL_VERBOSE, NULL); }\n' > sink_disabled.cpp
+$CXX -std=gnu++11 $SINKFLAGS -DDISABLE_LOGGING -c sink_disabled.cpp -o sink_disabled.o \
+    && $CXX -std=gnu++11 $SINKFLAGS -DDISABLE_LOGGING -c "$SRC/ArduinoLog.cpp" -o sink_disabled_al.o \
+    && pass "sink facade builds with DISABLE_LOGGING" || fail "sink facade with DISABLE_LOGGING"
+$CXX -std=gnu++11 $SINKFLAGS -DLOGGING_ARDUINOLOG_PREFIXED_ONLY -c sink_noarduino.cpp -o sink_prefixed.o && pass "sink facade with LOGGING_ARDUINOLOG_PREFIXED_ONLY" || fail "sink facade with LOGGING_ARDUINOLOG_PREFIXED_ONLY"
+printf '#include <Arduino.h>\n#include <ArduinoLog.h>\nvoid f(void) { Log.notice(F("x %%S %%d" CR), F("y"), 1); }\n' > sink_arduino_first.cpp
+printf '#include <ArduinoLog.h>\n#include <Arduino.h>\nvoid f(void) { Log.notice(F("x %%S %%d" CR), F("y"), 1); }\n' > sink_arduino_last.cpp
+$CXX -std=gnu++11 $SINKFLAGS -DARDUINO=100 -I$HERE/fake_arduino -c sink_arduino_first.cpp -o sink_arduino_first.o \
+    && $CXX -std=gnu++11 $SINKFLAGS -DARDUINO=100 -I$HERE/fake_arduino -c sink_arduino_last.cpp -o sink_arduino_last.o \
+    && $CXX -std=gnu++11 $SINKFLAGS -DARDUINO=100 -I$HERE/fake_arduino -c "$SRC/ArduinoLog.cpp" -o sink_arduino_al.o \
+    && pass "sink facade in an Arduino build: F() strings, Arduino.h before or after" || fail "sink facade in an Arduino build"
+printf '#include <ArduinoLog.h>\nstruct S { int a; };\nvoid f(void) { S s = { 1 }; Log.notice("x %%d" CR, s); }\n' > sink_badtype.cpp
+if $CXX -std=gnu++11 $SINKFLAGS -c sink_badtype.cpp -o sink_badtype.o 2> sink_badtype.log; then
+    fail "sink facade: an unsupported argument type compiles"
+elif grep -q "sink build: use a number" sink_badtype.log; then
+    pass "sink facade: an unsupported argument type is a compile error naming the sink build"
+else
+    fail "sink facade: unsupported argument type error text"
+fi
+
 echo "== level names (ArduinoLog.h, NimBLE) =="
 NAMES="-std=gnu++11 -Wall -Wextra -DARDUINO=100 -I$HERE/fake_arduino -I$SRC -I$HERE"
 $CXX $NAMES $SAN -DLOG_LEVEL=LOG_LEVEL_VERBOSE -o t_dti "$HERE/test_dti_compat.cpp" "$SRC/ArduinoLog.cpp" san_*.o -lpthread \

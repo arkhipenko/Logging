@@ -15,7 +15,7 @@ A flexible, thread-safe logging framework for C with support for multiple simult
 - **Recursion-Safe**: A log call made from inside a driver or formatter is dropped instead of deadlocking (per thread, or per task on FreeRTOS)
 - **Syslog-Compatible Levels**: 8 standard levels (EMERG through DEBUG)
 - **Fail-Safe**: Silent error handling - logging never crashes your application
-- **ArduinoLog Drop-In**: `ArduinoLog.h` replaces thijse/Arduino-Log 1.0.x without call-site changes, with full printf formatting (`%04x`, `%-8s`, `%.3f`) and type-safe arguments
+- **ArduinoLog Drop-In**: `ArduinoLog.h` replaces thijse/Arduino-Log 1.0.x without call-site changes, with full printf formatting (`%04x`, `%-8s`, `%.3f`) and type-safe arguments; with `LOGGING_ARDUINOLOG_SINK` the same interface writes to a byte sink without Arduino (3.2.0)
 
 ## Quick Start
 
@@ -255,8 +255,39 @@ Format specifications:
 - Output layout (as ArduinoLog): prefix callback, `N: `, message, newline, suffix callback. One trailing CR in the message is removed, so every call is one line.
 - `Log.begin()` installs one backend (`log_driver_arduino_print`) unless `log_init()` was called before. Then it only sets the level and the output settings. `log_driver_arduino_print` can also be used in your own backend array with a `log_arduino_print_cfg_t` (layout `LOG_ARDUINO_LAYOUT_ARDUINOLOG` or `LOG_ARDUINO_LAYOUT_STANDARD`).
 - Code size, measured with the ESP32 compiler on 20 typical calls: about 45 bytes per call site at `-Og` and 43 at `-Os` (ArduinoLog: 54 and 49). The library itself adds about 8-10 KB of fixed code (ArduinoLog: about 1.5 KB).
-- Stack, measured with the ESP32 compiler: a call needs about 640 bytes at its deepest point (formatting an integer) and 320 bytes in the Print driver, plus the Serial write chain. The message buffer is static, not on the task stack. Integers and strings are formatted without printf; only printf-style floats (`%.3f`, `%e`, `%g`) use `snprintf`, whose frame is about 800 bytes more.
+- Stack, measured with the ESP32 compiler: a call needs about 640 bytes at its deepest point (formatting an integer) and 320 bytes in the Print driver, plus the Serial write chain (368 bytes in the sink driver, plus the sink function). The message buffer is static, not on the task stack. Integers and strings are formatted without printf; only printf-style floats (`%.3f`, `%e`, `%g`) use `snprintf`, whose frame is about 800 bytes more.
 - Differences from ArduinoLog: a message longer than `LOG_MESSAGE_BUFFER_SIZE` - 1 characters (default 1023) is truncated; raise the size for long payloads (it costs static RAM, not stack); `semLog` does not exist (the library mutex replaces it); a message without CR is still a complete line.
+
+### Without Arduino: the sink facade (`LOGGING_ARDUINOLOG_SINK`, 3.2.0)
+
+The same `Log.xxx(fmt, ...)` interface for a build that has no Arduino core, or that keeps Arduino out of its own sources (a firmware core behind a platform abstraction layer). With `LOGGING_ARDUINOLOG_SINK` defined as a global build flag, `ArduinoLog.h` does not include `Arduino.h`:
+
+- `Log.begin(level, sink, showLevel)` and `Log.setOutput(sink)` take a byte sink `void sink(const char *data, size_t len)` (type `log_sink_t`) instead of `Print *`.
+- The prefix and suffix callbacks receive the sink: `void prefix(log_sink_t out) { out("1234 ", 5); }`. `printfunction` is `void (*)(log_sink_t)`.
+- The `String` and `IPAddress` argument types and the `String` format argument are left out; `%S` and `%P` take a `const char *`. In a file that also includes `Arduino.h`, an `F()` string still works as the format and as an argument. Everything else (levels, layout, `CR`, `DISABLE_LOGGING`, `DISABLE_STATIC_LOG`, the format specifications, the compiled-in level) is unchanged.
+- The driver is `log_driver_sink` (the Print build has `log_driver_arduino_print`); both use `log_arduino_print_cfg_t`, whose `output` member is the sink or the `Print *`. `LOG_ARDUINOLOG_DRIVER` names the one in use.
+- The sink is called under the library lock. A call that waited longer than `LOGGING_LOCK_TIMEOUT_MS` (default 200 ms) for the lock goes on without it, so two tasks can be inside the sink at the same time; a sink that must not be entered twice needs its own protection. `len` can be 0 (an empty message).
+- `ArduinoLog.cpp` compiles when `ARDUINO` or `LOGGING_ARDUINOLOG_SINK` is defined. The platform (lock, guard, timestamp) is selected as before: a FreeRTOS Cortex-M build without Arduino still gets the FreeRTOS port.
+
+```cpp
+#include <ArduinoLog.h>                 // built with -DLOGGING_ARDUINOLOG_SINK
+#include <stdio.h>
+
+extern void uart_write(const char *data, size_t len);   // the application's byte sink
+extern unsigned long time_ms(void);                     // the application's clock
+
+void prefix(log_sink_t out) {
+    char b[16];
+    int n = snprintf(b, sizeof(b), "%lu ", time_ms());
+    if (n > 0) out(b, (size_t)n < sizeof(b) ? (size_t)n : sizeof(b) - 1);
+}
+
+void init(void) {
+    Log.begin(ARDUINO_LOG_LEVEL_VERBOSE, uart_write);
+    Log.setPrefix(prefix);
+    Log.notice("value 0x%04x, name %S, ok %t" CR, 26, "pump", true);
+}
+```
 
 ## Timestamp Formats
 
@@ -388,6 +419,10 @@ Before 3.1.2, a FreeRTOS build on a Cortex-M core other than STM32 and ESP32 (fo
 - A log call from an interrupt handler is dropped. Before, it ran unprotected.
 - An application that overrode `log_lock`, `log_guard_enter` or another hook gets a duplicate-symbol link error. Define `LOGGING_CUSTOM_PLATFORM` (own hooks) or `LOGGING_FREERTOS_DISABLE` (old behaviour).
 - `Log.begin()` and `log_platform_init()` create the mutex; `ArduinoLog.h` users need no code change.
+
+### Upgrading to 3.2.0 (sink facade)
+
+Nothing changes for an Arduino build. `LOGGING_ARDUINOLOG_SINK` is opt-in; see "Without Arduino: the sink facade" under ArduinoLog Compatibility.
 
 ## API Reference
 
@@ -601,6 +636,10 @@ Define these as compiler flags, so that the library sources and your code see th
 // ArduinoLog.h: define only ARDUINO_LOG_LEVEL_*, not LOG_LEVEL_SILENT..VERBOSE
 #define LOGGING_ARDUINOLOG_PREFIXED_ONLY
 
+// ArduinoLog.h without Arduino: Log writes to a log_sink_t function, no Arduino.h,
+// no String / __FlashStringHelper / IPAddress arguments (see ArduinoLog Compatibility)
+#define LOGGING_ARDUINOLOG_SINK
+
 // Timestamp buffer size (default: 32)
 #define LOGGING_TIMESTAMP_BUFFER_SIZE 32
 
@@ -654,7 +693,7 @@ The framework is designed to be fail-safe:
 ## Testing
 
 ```bash
-tests/host/run.sh                                   # Linux host tests (gcc, AddressSanitizer)
+tests/host/run.sh                                   # Linux host tests (gcc, AddressSanitizer; ArduinoLog.h with the fake Arduino layer and with LOGGING_ARDUINOLOG_SINK)
 FREERTOS_KERNEL=<FreeRTOS-Kernel> tests/stm32/run.sh          # Cortex-M builds with arm-none-eabi-gcc (STM32 and FreeRTOS Cortex-M ports, platform selection rules)
 FREERTOS_KERNEL=<FreeRTOS-Kernel> tests/freertos_host/run.sh  # STM32 FreeRTOS and FreeRTOS Cortex-M ports on the POSIX simulator
 tests/stack/run.sh                                  # ESP32 stack budget (PlatformIO xtensa toolchain)
@@ -673,7 +712,7 @@ Logging/
 |   +-- logging_platform.h  # Platform selection
 |   +-- logging_core.c      # Core implementation
 |   +-- logging_format.h/.c # Typed-argument printf formatter
-|   +-- ArduinoLog.h/.cpp   # ArduinoLog-compatible interface, Arduino Print driver
+|   +-- ArduinoLog.h/.cpp   # ArduinoLog-compatible interface, Arduino Print driver or sink driver
 |   +-- backends/
 |   |   +-- console.c       # Console backend (stdout)
 |   |   +-- file.c          # File backend
