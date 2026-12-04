@@ -20,6 +20,7 @@
 #define configTOTAL_HEAP_SIZE                   (1024 * 1024)
 #define INCLUDE_vTaskDelay                      1
 #define INCLUDE_vTaskDelete                     1
+#define INCLUDE_xTaskGetSchedulerState          1
 #define configASSERT(x) do { if (!(x)) { printf("ASSERT %s:%d\n", __FILE__, __LINE__); abort(); } } while (0)
 
 #endif

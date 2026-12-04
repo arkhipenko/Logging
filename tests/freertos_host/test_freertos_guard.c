@@ -2,10 +2,13 @@
   ******************************************************************************
   * @file           : test_freertos_guard.c
   * @brief          : FreeRTOS lock and per-task recursion guard (STM32 port,
-  *                   or the FreeRTOS Cortex-M port with LOGGING_FREERTOS_CM_SIM)
-  *                   running on the FreeRTOS POSIX simulator
+  *                   the FreeRTOS Cortex-M port with LOGGING_FREERTOS_CM_SIM,
+  *                   or the ESP32 port with ESP_PLATFORM) running on the
+  *                   FreeRTOS POSIX simulator
   * @note           : Several tasks log at once while the driver blocks, so
   *                   tasks queue inside the library. No line may be lost.
+  *                   A nested call is dropped before and after the scheduler
+  *                   starts.
   ******************************************************************************
   */
 
@@ -22,6 +25,35 @@
 
 #ifndef EXPECT_ALL
 #define EXPECT_ALL 1
+#endif
+
+#if defined(ESP_PLATFORM)
+// The ESP32 port is compiled into this file, so the driver can see which
+// guard flag a call holds
+#include "platforms/esp32.c"
+
+// ESP-IDF stand-ins for the simulator
+BaseType_t xPortInIsrContext(void) { return pdFALSE; }
+int64_t esp_timer_get_time(void) { return (int64_t)xTaskGetTickCount() * 1000; }
+
+// Guard flag held during a driver call: the boot flag before the scheduler
+// starts, the task's own flag after
+static volatile int g_flag_pre = 0;
+static volatile int g_flag_post = 0;
+static volatile int g_flag_wrong = 0;
+static void check_guard_flags(void) {
+    if (xTaskGetSchedulerState() == taskSCHEDULER_NOT_STARTED) {
+        g_flag_pre++;
+        if (log_guard_boot_flag != 1 || log_guard_flag != 0) {
+            g_flag_wrong++;
+        }
+    } else {
+        g_flag_post++;
+        if (log_guard_boot_flag != 0 || log_guard_flag != 1) {
+            g_flag_wrong++;
+        }
+    }
+}
 #endif
 
 // HAL and CMSIS stand-ins for the simulator
@@ -55,6 +87,9 @@ static void cap_write(void *internal, const log_backend_cfg_t *cfg,
                       const char *timestamp_str, const char *message) {
     (void)internal; (void)cfg; (void)level; (void)tag; (void)file; (void)line; (void)timestamp_str;
     g_lines++;
+#if defined(ESP_PLATFORM)
+    check_guard_flags();
+#endif
     if (strstr(message, "recurse")) {
         g_nested_attempts++;
         LOGGING_ERR("nested", "must be dropped");
@@ -70,6 +105,7 @@ static log_backend_cfg_t g_backends[] = {
 };
 
 static volatile int g_done = 0;
+static int g_pre_ok = 0;
 
 static void worker(void *arg) {
     int id = (int)(intptr_t)arg;
@@ -87,21 +123,27 @@ static void monitor(void *arg) {
     }
     int before = g_lines;
     LOGGING_INFO("m", "recurse once");
-    int ok = 1;
-    int expected = 1 + TASKS * MESSAGES;   // pre-scheduler line plus workers
+    int ok = g_pre_ok;
+    int expected = 2 + TASKS * MESSAGES;   // two pre-scheduler lines plus workers
 #if EXPECT_ALL
     printf("%s every line from %d concurrent tasks arrived (%d of %d)\n",
            (before == expected) ? "PASS" : "FAIL", TASKS, before, expected);
     ok &= (before == expected);
 #else
     printf("%s table overflow drops lines without hanging (%d of %d)\n",
-           (before > 1 && before < expected) ? "PASS" : "FAIL", before, expected);
-    ok &= (before > 1 && before < expected);
+           (before > 2 && before < expected) ? "PASS" : "FAIL", before, expected);
+    ok &= (before > 2 && before < expected);
 #endif
     printf("%s nested call from the driver is dropped (lines %d -> %d, attempts %d)\n",
-           (g_lines == before + 1 && g_nested_attempts == 1) ? "PASS" : "FAIL",
+           (g_lines == before + 1 && g_nested_attempts == 2) ? "PASS" : "FAIL",
            before, g_lines, g_nested_attempts);
-    ok &= (g_lines == before + 1 && g_nested_attempts == 1);
+    ok &= (g_lines == before + 1 && g_nested_attempts == 2);
+#if defined(ESP_PLATFORM)
+    int flags_ok = (g_flag_pre == 2 && g_flag_post == g_lines - 2 && g_flag_wrong == 0);
+    printf("%s ESP32 guard: boot flag before the scheduler (%d calls), task flag after (%d calls), %d wrong\n",
+           flags_ok ? "PASS" : "FAIL", g_flag_pre, g_flag_post, g_flag_wrong);
+    ok &= flags_ok;
+#endif
     fflush(stdout);
     exit(ok ? 0 : 1);
 }
@@ -110,6 +152,10 @@ int main(void) {
     log_platform_init();
     log_init(g_backends, 1);
     LOGGING_INFO("main", "before the scheduler");
+    LOGGING_INFO("main", "recurse before the scheduler");
+    g_pre_ok = (g_lines == 2 && g_nested_attempts == 1);
+    printf("%s nested call before the scheduler is dropped (lines %d, attempts %d)\n",
+           g_pre_ok ? "PASS" : "FAIL", g_lines, g_nested_attempts);
 
     for (int i = 0; i < TASKS; i++) {
         xTaskCreate(worker, "w", configMINIMAL_STACK_SIZE, (void *)(intptr_t)i, 1 + (i % 3), NULL);

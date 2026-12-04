@@ -18,6 +18,7 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 #include "esp_timer.h"
 
 // *************************************************************************
@@ -26,8 +27,13 @@
 
 static SemaphoreHandle_t log_mutex_handle = NULL;
 
-// Recursion guard: ESP-IDF gives every FreeRTOS task its own thread-local storage
+// Recursion guard. After the scheduler starts, ESP-IDF gives every FreeRTOS
+// task its own thread-local storage. Before that (C++ static constructors run
+// then), the thread-local storage pointer is not set up and a thread-local
+// variable is at a wrong address, so one plain flag is used. User code runs
+// only on core 0 before the scheduler starts.
 static __thread int log_guard_flag = 0;
+static int log_guard_boot_flag = 0;
 
 // *************************************************************************
 //  Platform Initialization
@@ -96,17 +102,37 @@ void log_unlock(void) {
 }
 
 /**
+ * @brief Recursion guard flag of the caller
+ *
+ * The scheduler cannot start inside a log call, so enter and exit of one
+ * call always get the same flag.
+ *
+ * @return The boot flag before the scheduler starts, else this task's flag
+ */
+static inline int *log_guard_slot(void) {
+    if (xTaskGetSchedulerState() == taskSCHEDULER_NOT_STARTED) {
+        return &log_guard_boot_flag;
+    }
+    return &log_guard_flag;
+}
+
+/**
  * @brief Enter the logging library on this task
  *
  * Calls from interrupt context are refused: the mutex is not ISR safe.
+ * Also safe before the scheduler starts (C++ static constructors).
  *
  * @return false if this task is already inside a log call, or in an ISR
  */
 bool log_guard_enter(void) {
-    if (xPortInIsrContext() || log_guard_flag) {
+    if (xPortInIsrContext()) {
         return false;
     }
-    log_guard_flag = 1;
+    int *flag = log_guard_slot();
+    if (*flag) {
+        return false;
+    }
+    *flag = 1;
     return true;
 }
 
@@ -114,7 +140,7 @@ bool log_guard_enter(void) {
  * @brief Leave the logging library on this task
  */
 void log_guard_exit(void) {
-    log_guard_flag = 0;
+    *log_guard_slot() = 0;
 }
 
 #endif // LOGGING_PLATFORM_ESP32

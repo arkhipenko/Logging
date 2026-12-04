@@ -424,6 +424,12 @@ Before 3.1.2, a FreeRTOS build on a Cortex-M core other than STM32 and ESP32 (fo
 
 Nothing changes for an Arduino build. `LOGGING_ARDUINOLOG_SINK` is opt-in; see "Without Arduino: the sink facade" under ArduinoLog Compatibility.
 
+### Upgrading to 3.2.1 (ESP32 log calls before the scheduler)
+
+Before 3.2.1, a log call on ESP32 made before the FreeRTOS scheduler started (for example from the constructor of a global C++ object) used a thread-local flag before ESP-IDF had set up thread-local storage. The call could crash or overwrite memory. 3.2.1 uses one plain flag until the scheduler starts. No code change is needed.
+
+Calls through the ArduinoLog `Log` object from such a constructor are still not reliable: the constructor can run before `Log` itself is constructed, and then the call is dropped, and a `Log.begin()` made there is reset when `Log` is constructed. Use the `LOGGING_*` macros in constructors, and call `Log.begin()` from `setup()`.
+
 ## API Reference
 
 ### Initialization and Cleanup
@@ -677,6 +683,7 @@ Define these as compiler flags, so that the library sources and your code see th
 - A call waits up to `LOGGING_LOCK_TIMEOUT_MS` for the mutex. On timeout it proceeds without the lock (prevents deadlocks), formatting into a small stack buffer (`LOGGING_UNLOCKED_BUFFER_SIZE`, 128 bytes), so a long message is cut. Its output may then interleave with another call.
 - While `log_init()` or `log_deinit()` runs, a call that times out is dropped instead.
 - The recursion guard is per thread (POSIX, ESP32) or per task (STM32 FreeRTOS, FreeRTOS Cortex-M). A log call made from inside a driver or formatter is dropped.
+- On ESP32, before the FreeRTOS scheduler starts, the guard is one flag for the whole program, because thread-local storage is not set up yet. A `LOGGING_*` call from the constructor of a global C++ object is safe (3.2.1).
 - On STM32 with FreeRTOS and on FreeRTOS Cortex-M, at most `LOGGING_MAX_TASKS` tasks can be inside the library at once (logging or waiting for the lock). A call beyond that is dropped. The table counts tasks inside at the same moment, not tasks that ever log.
 - Log calls from interrupt handlers are dropped on STM32 FreeRTOS, FreeRTOS Cortex-M and ESP32. On STM32 bare metal they are allowed, and dropped while the main loop is inside a log call.
 
@@ -695,7 +702,7 @@ The framework is designed to be fail-safe:
 ```bash
 tests/host/run.sh                                   # Linux host tests (gcc, AddressSanitizer; ArduinoLog.h with the fake Arduino layer and with LOGGING_ARDUINOLOG_SINK)
 FREERTOS_KERNEL=<FreeRTOS-Kernel> tests/stm32/run.sh          # Cortex-M builds with arm-none-eabi-gcc (STM32 and FreeRTOS Cortex-M ports, platform selection rules)
-FREERTOS_KERNEL=<FreeRTOS-Kernel> tests/freertos_host/run.sh  # STM32 FreeRTOS and FreeRTOS Cortex-M ports on the POSIX simulator
+FREERTOS_KERNEL=<FreeRTOS-Kernel> tests/freertos_host/run.sh  # STM32 FreeRTOS, FreeRTOS Cortex-M and ESP32 ports on the POSIX simulator
 tests/stack/run.sh                                  # ESP32 stack budget (PlatformIO xtensa toolchain)
 ```
 
